@@ -382,8 +382,15 @@ with tab_history:
         if df.empty:
             st.caption(f"找不到符合「{q}」的紀錄。")
 
-        # 依紀錄ID分組，新的在上面
-        order = df.drop_duplicates("紀錄ID").sort_values("建立時間", ascending=False)["紀錄ID"].tolist()
+        # 試算表的小時可能只有一位數，按實際建立時間排序，缺值留在最後。
+        records = df.drop_duplicates("紀錄ID")
+        order = records.sort_values(
+            "建立時間",
+            key=lambda times: pd.to_datetime(times, format="mixed", errors="coerce", utc=True),
+            ascending=False,
+            kind="stable",
+            na_position="last",
+        )["紀錄ID"].tolist()
         st.caption(f"共 {len(order)} 筆商品評估")
 
         for rid in order:

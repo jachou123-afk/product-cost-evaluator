@@ -22,7 +22,7 @@ HEADERS = [
     "成本pcs_RMB", "台幣成本", "預計售價", "毛利率",
     "匯率", "每材NT", "海運每kgNT", "海快RMB每kg",
     "建立時間", "更新時間",
-    "中國境內運費RMB", "運送方式",
+    "中國境內運費RMB", "運送方式", "每組箱數",
 ]
 
 SHIPPING = ("自動比價", "指定海運", "指定海快")
@@ -58,10 +58,14 @@ def load_records() -> pd.DataFrame:
     values = ws.get_all_values()
     if len(values) <= 1:
         return pd.DataFrame(columns=HEADERS)
-    df = pd.DataFrame(values[1:], columns=values[0]).fillna("")
+    # 加欄前的舊列可能省略尾端空值，補齊後再建立資料表。
+    header = values[0]
+    rows = [r + [""] * (len(header) - len(r)) for r in values[1:]]
+    df = pd.DataFrame(rows, columns=header).fillna("")
     for c in HEADERS:
         if c not in df.columns:
             df[c] = ""
+    df["每組箱數"] = df["每組箱數"].replace("", "1")
     return df[HEADERS]
 
 
@@ -86,15 +90,16 @@ def save_settings(s: dict):
 
 def save_record_rows(rows: list, editing_id=None):
     ws = get_ws(RECORD_SHEET, HEADERS)
-    # 舊表只補末端兩欄，不重寫歷史資料。
+    # 支援原始 30 欄與已加境內運費、運送方式的 32 欄版本。
     header = ws.row_values(1)
-    if header != HEADERS and header != HEADERS[:-2]:
+    if header not in (HEADERS, HEADERS[:-1], HEADERS[:-3]):
         st.error("評估紀錄欄位與預期不同，請先核對表頭，尚未寫入。")
         st.stop()
-    if header == HEADERS[:-2]:
+    if len(header) < len(HEADERS):
         if ws.col_count < len(HEADERS):
             ws.add_cols(len(HEADERS) - ws.col_count)
-        ws.update(range_name="AE1:AF1", values=[HEADERS[-2:]])
+        start = gspread.utils.rowcol_to_a1(1, len(header) + 1)
+        ws.update(range_name=f"{start}:AG1", values=[HEADERS[len(header):]])
     # 編輯時只改同一筆紀錄，避免先清空整表。
     if editing_id:
         old = [i for i, key in enumerate(ws.col_values(1), 1) if key == editing_id]
@@ -102,7 +107,7 @@ def save_record_rows(rows: list, editing_id=None):
             st.error("原紀錄已不存在，請重新整理歷史紀錄。")
             st.stop()
         ws.batch_update(
-            [{"range": f"A{i}:AF{i}", "values": [row]} for i, row in zip(old, rows)],
+            [{"range": f"A{i}:AG{i}", "values": [row]} for i, row in zip(old, rows)],
             value_input_option="USER_ENTERED",
         )
         for i in reversed(old[len(rows):]):
@@ -133,8 +138,14 @@ def fnum(x, default=0.0):
         return default
 
 
-def calc_freight(L, W, H, kg, s, choice=SHIPPING[0]):
-    cai = (L * W * H) / CAI_DIVISOR
+def group_totals(L, W, H, kg, boxes):
+    """同尺寸、同毛重的外箱合計，保留原始精度到最後計價。"""
+    cm3 = L * W * H * boxes
+    return kg * boxes, cm3 / 1_000_000, cm3 / CAI_DIVISOR
+
+
+def calc_freight(L, W, H, kg, s, choice=SHIPPING[0], boxes=1):
+    kg, cbm, cai = group_totals(L, W, H, kg, boxes)
     sea_vol_nt = cai * fnum(s["每材NT"])
     sea_wt_nt = kg * fnum(s["海運每kgNT"])
     sea_nt = max(sea_vol_nt, sea_wt_nt)
@@ -150,13 +161,16 @@ def calc_freight(L, W, H, kg, s, choice=SHIPPING[0]):
     elif choice == "指定海快":
         method, best = "海快", express_rmb
     basis = "材積" if sea_vol_nt >= sea_wt_nt else "重量"
-    return dict(cai=cai, sea_vol_nt=sea_vol_nt, sea_wt_nt=sea_wt_nt,
+    # 多箱合計後才取到人民幣分，單箱沿用舊紀錄計價精度。
+    if boxes > 1:
+        best = round(best, 2)
+    return dict(kg=kg, cbm=cbm, cai=cai, sea_vol_nt=sea_vol_nt, sea_wt_nt=sea_wt_nt,
                 sea_rmb=sea_rmb, express_rmb=express_rmb,
                 best=best, method=method, basis=basis)
 
 
 def calc_costs(variants, domestic, freight, rate):
-    """境內運費按總件數分攤，國際運費沿用逐規格計箱或手動指定。"""
+    """境內運費按總件數分攤，國際運費每規格採整組運費或手填總額，皆只計一次。"""
     total = sum(v["數量"] for v in variants)
     per_item = domestic / total if total else 0.0
     results = []
@@ -169,6 +183,13 @@ def calc_costs(variants, domestic, freight, rate):
         margin = 1 - nt / v["售價"] if v["售價"] and qty else None
         results.append((goods, international, unit, nt, margin))
     return results
+
+
+def show_totals(boxes, kg, cbm, cai):
+    st.markdown(
+        f"**每組 {boxes} 箱**　·　總毛重 **{kg:,.2f} kg**"
+        f"　·　總材積 **{cbm:,.6f} m³**（{cai:,.4f} 材）"
+    )
 
 
 def margin_label(m):
@@ -193,7 +214,7 @@ def reset_form():
     st.session_state.form = {
         "貨號": "", "商品名稱": "", "選品日期": date.today(),
         "備註": "", "商品連結": "", "境內": 0.0, "方式": SHIPPING[0],
-        "長": 0.0, "寬": 0.0, "高": 0.0, "毛重": 0.0,
+        "長": 0.0, "寬": 0.0, "高": 0.0, "毛重": 0.0, "每組箱數": 1,
     }
     st.session_state.variants = [new_variant()]
     st.session_state.editing_id = None
@@ -202,7 +223,7 @@ def reset_form():
 def save_evaluation(settings):
     f = st.session_state.form
     variants = st.session_state.variants
-    fr = calc_freight(f["長"], f["寬"], f["高"], f["毛重"], settings, f["方式"])
+    fr = calc_freight(f["長"], f["寬"], f["高"], f["毛重"], settings, f["方式"], f["每組箱數"])
     rate = fnum(settings["匯率"], 1) or 1
     total_qty = sum(v["數量"] for v in variants)
     costs = calc_costs(variants, f["境內"], fr["best"], rate)
@@ -228,7 +249,7 @@ def save_evaluation(settings):
                 round(cost_rmb, 3), round(cost_nt, 2), v["售價"],
                 round(margin, 4) if margin is not None else "",
                 settings["匯率"], settings["每材NT"], settings["海運每kgNT"], settings["海快RMB每kg"],
-                f.get("建立時間") or now, now, f["境內"], f["方式"],
+                f.get("建立時間") or now, now, f["境內"], f["方式"], f["每組箱數"],
             ])
         save_record_rows(rows, st.session_state.editing_id)
         st.session_state.saved_message = f"已儲存「{f['商品名稱']}」，共 {len(rows)} 個規格"
@@ -280,12 +301,17 @@ with tab_new:
     f["備註"] = st.text_input("備註", f["備註"], placeholder="關鍵字搜量、競品價格、供應商條件…")
 
     st.subheader("② 箱規與運費")
-    st.caption("請填一箱的外箱尺寸和毛重。")
-    c = st.columns(4)
+    st.caption("填單箱尺寸與含包材毛重。相同箱規可合併試算，例如一間儲物房分兩箱，每組箱數填 2，商品數量填 1。")
+    c = st.columns(5)
     f["長"] = c[0].number_input("長 (cm)", min_value=0.0, value=float(f["長"]), step=1.0, key=f"field_{rev}_長")
     f["寬"] = c[1].number_input("寬 (cm)", min_value=0.0, value=float(f["寬"]), step=1.0, key=f"field_{rev}_寬")
     f["高"] = c[2].number_input("高 (cm)", min_value=0.0, value=float(f["高"]), step=1.0, key=f"field_{rev}_高")
-    f["毛重"] = c[3].number_input("毛重 (kg)", min_value=0.0, value=float(f["毛重"]), step=0.5, key=f"field_{rev}_毛重")
+    f["毛重"] = c[3].number_input("單箱毛重 (kg)", min_value=0.0, value=float(f["毛重"]), step=0.5, key=f"field_{rev}_毛重")
+
+    f["每組箱數"] = c[4].number_input(
+        "每組箱數", min_value=1, value=f.get("每組箱數", 1), step=1, key=f"boxes_{rev}",
+        help="每組同尺寸、同毛重的紙箱數。只影響總毛重、材積和自動估算的國際運費。",
+    )
 
     c = st.columns(2)
     f["境內"] = c[0].number_input(
@@ -296,31 +322,35 @@ with tab_new:
         "運送方式", SHIPPING, index=SHIPPING.index(f.get("方式", SHIPPING[0])),
         key=f"shipping_{rev}", help="自動比價採用海運與海快中較低的運費。指定方式時依該方式計算。",
     )
-    fr = calc_freight(f["長"], f["寬"], f["高"], f["毛重"], settings, f["方式"])
+    fr = calc_freight(f["長"], f["寬"], f["高"], f["毛重"], settings, f["方式"], f["每組箱數"])
     rate = fnum(settings["匯率"], 1) or 1
 
+    show_totals(f["每組箱數"], fr["kg"], fr["cbm"], fr["cai"])
     freight_df = pd.DataFrame([
-        ["海運（材積）", f"材數 {fr['cai']:.3f} × {settings['每材NT']} NT/材", f"{fr['sea_vol_nt']:.0f}", f"{fr['sea_vol_nt']/rate:.1f}"],
-        ["海運（重量）", f"{f['毛重']} kg × {settings['海運每kgNT']} NT/kg", f"{fr['sea_wt_nt']:.0f}", f"{fr['sea_wt_nt']/rate:.1f}"],
-        ["海快（重量）", f"{f['毛重']} kg × {settings['海快RMB每kg']} RMB/kg", "—", f"{fr['express_rmb']:.1f}"],
+        ["海運（材積）", f"材數 {fr['cai']:.3f} × {settings['每材NT']} NT/材", f"{fr['sea_vol_nt']:.2f}", f"{fr['sea_vol_nt']/rate:.2f}"],
+        ["海運（重量）", f"{fr['kg']:g} kg × {settings['海運每kgNT']} NT/kg", f"{fr['sea_wt_nt']:.2f}", f"{fr['sea_wt_nt']/rate:.2f}"],
+        ["海快（重量）", f"{fr['kg']:g} kg × {settings['海快RMB每kg']} RMB/kg", "—", f"{fr['express_rmb']:.2f}"],
     ], columns=["運送方式", "計算", "NT", "RMB"])
     st.dataframe(freight_df, hide_index=True)
 
     hint = f"（取{fr['basis']}）" if fr["method"] == "海運" else ""
     if fr["best"] > 0:
-        st.info(f"**{f['方式']} · 採用{fr['method']}{hint}**　國際運費 **{fr['best']:.2f} RMB／箱**"
+        st.info(f"**{f['方式']} · 採用{fr['method']}{hint}**　國際運費 **{fr['best']:.2f} RMB／組**"
                 f"（NT${fr['best'] * rate:,.2f}）　中國境內運費另計")
     else:
         st.warning("請補齊箱規或毛重，尚無法估算所選方式的國際運費。")
 
     st.subheader("③ 規格成本試算")
-    st.caption("中國境內運費按件數分攤。國際運費每列預設一整箱，混裝時請分別填入各款分攤的國際運費。")
+    st.caption("中國境內運費按件數分攤。每列預設計入一組的國際運費。混裝請逐列填分攤額，手填金額不再乘箱數。")
     outputs = []
     for i, v in enumerate(st.session_state.variants):
         c = st.columns([1.5, 1, 1, 1, 1, 0.5])
         v["規格"] = c[0].text_input("規格名稱", v["規格"], key=f"vn{rev}_{i}", placeholder=f"規格 {i+1}")
         v["單價"] = c[1].number_input("單個價格 (RMB)", min_value=0.0, value=float(v["單價"]), step=0.1, key=f"vp{rev}_{i}")
-        v["數量"] = c[2].number_input("一箱數量 (pcs)", min_value=0, value=int(v["數量"]), step=10, key=f"vq{rev}_{i}")
+        v["數量"] = c[2].number_input(
+            "每組商品數量", min_value=0, value=int(v["數量"]), step=1, key=f"vq{rev}_{i}",
+            help="這組外箱內可販售的商品總數。分裝多箱的單件商品填 1。",
+        )
         v["售價"] = c[3].number_input("預計售價 (NT)", min_value=0, value=int(v["售價"]), step=1, key=f"vs{rev}_{i}")
         v["運費覆蓋"] = c[4].number_input("國際運費 (RMB, 0=自動)", min_value=0.0, value=float(v["運費覆蓋"]), step=1.0, key=f"vf{rev}_{i}")
         if len(st.session_state.variants) > 1 and c[5].button("🗑️", key=f"vd{rev}_{i}"):
@@ -337,8 +367,9 @@ with tab_new:
     for out, v, (goods, intl, unit, nt, margin) in zip(outputs, variants, costs):
         if v["數量"]:
             share = f["境內"] * v["數量"] / total_qty
+            source = "手填" if v["運費覆蓋"] else "自動"
             out.markdown(
-                f"貨款 **¥{goods:,.2f}**　·　境內分攤 **¥{share:.2f}**　·　國際 **¥{intl:.2f}**"
+                f"貨款 **¥{goods:,.2f}**　·　境內分攤 **¥{share:.2f}**　·　國際（{source}） **¥{intl:.2f}**"
                 f"　·　每件 **¥{unit:.2f}／NT${nt:.2f}**　·　毛利率 **{margin_label(margin)}**"
             )
     if total_qty:
@@ -402,17 +433,24 @@ with tab_history:
             domestic = fnum(first["中國境內運費RMB"])
             choice = first["運送方式"] or SHIPPING[0]
             method = first["建議方式"]
+            boxes = max(1, int(fnum(first["每組箱數"], 1)))
             intl = pd.to_numeric(g["採用運費RMB"], errors="coerce").fillna(0).sum()
             domestic_label = f"¥{domestic:,.2f}" if first["中國境內運費RMB"] != "" else "未另列"
             title = (
-                f"{sku}{first['商品名稱']}　｜　{first['選品日期']}　｜　{method} · 國際 ¥{intl:,.2f}"
+                f"{sku}{first['商品名稱']}　｜　{first['選品日期']}　｜　每組 {boxes} 箱 · {method} · 國際 ¥{intl:,.2f}"
                 f" · 境內 {domestic_label}　｜　最高毛利 {margin_label(best_m)}"
             )
 
             with st.expander(title):
                 st.caption(
-                    f"箱規 {first['長cm']}×{first['寬cm']}×{first['高cm']} cm　·　{first['毛重kg']} kg"
-                    f"　·　材數 {first['材數']}　·　海運 {first['海運RMB']} / 海快 {first['海快RMB']} RMB"
+                    f"單箱 {first['長cm']}×{first['寬cm']}×{first['高cm']} cm，毛重 {first['毛重kg']} kg"
+                )
+                weight, cbm, cai = group_totals(
+                    *(fnum(first[k]) for k in ("長cm", "寬cm", "高cm", "毛重kg")), boxes
+                )
+                show_totals(boxes, weight, cbm, cai)
+                st.caption(
+                    f"每組試算　海運 ¥{first['海運RMB']} / 海快 ¥{first['海快RMB']}"
                     f"　·　匯率 {first['匯率']}　·　{choice}"
                 )
                 show = g[["規格", "單價RMB", "一箱數量", "整箱RMB", "成本pcs_RMB", "台幣成本", "預計售價", "毛利率"]].copy()
@@ -422,6 +460,7 @@ with tab_history:
                 show["毛利率"] = pd.to_numeric(show["毛利率"], errors="coerce").map(
                     lambda m: margin_label(m) if pd.notna(m) else "—"
                 )
+                show.rename(columns={"一箱數量": "每組商品數量", "整箱RMB": "每組貨款RMB"}, inplace=True)
                 st.dataframe(show, hide_index=True)
                 if first["備註"]:
                     st.caption(f"備註：{first['備註']}")
@@ -431,7 +470,7 @@ with tab_history:
                 b1, b2, b3, _ = st.columns([1, 1.2, 1, 4])
                 if b1.button("✏️ 編輯", key=f"e{rid}"):
                     st.session_state.form = {
-                        "境內": domestic, "方式": choice if choice in SHIPPING else SHIPPING[0],
+                        "每組箱數": boxes, "境內": domestic, "方式": choice if choice in SHIPPING else SHIPPING[0],
                         "貨號": first["貨號"], "商品名稱": first["商品名稱"],
                         "建立時間": first["建立時間"],
                         "選品日期": pd.to_datetime(first["選品日期"]).date(),
@@ -449,7 +488,7 @@ with tab_history:
                     st.rerun()
                 if b2.button("📋 複製為新評估", key=f"c{rid}"):
                     st.session_state.form = {
-                        "境內": domestic, "方式": choice if choice in SHIPPING else SHIPPING[0],
+                        "每組箱數": boxes, "境內": domestic, "方式": choice if choice in SHIPPING else SHIPPING[0],
                         "貨號": first["貨號"], "商品名稱": first["商品名稱"] + "（副本）",
                         "選品日期": date.today(),
                         "備註": first["備註"], "商品連結": first["商品連結"],

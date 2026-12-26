@@ -74,7 +74,8 @@ class CartonTests(unittest.TestCase):
         self.click("編輯")
         self.assertEqual(self.field("每組箱數").value, 2)
         self.field("每組箱數").set_value(3).run()
-        self.field("國際運費 (RMB, 0=自動)").set_value(120.0).run()
+        self.at.radio[0].set_value("手動輸入").run()
+        self.field("手動運費 (RMB)").set_value(120.0).run()
         self.click("儲存這筆")
         write = self.ws.batch_update.call_args.args[0][0]
         self.assertEqual(write["range"], "A2:AG2")
@@ -84,15 +85,79 @@ class CartonTests(unittest.TestCase):
     def test_mixed_manual_shares_do_not_multiply(self):
         self.enter()
         self.click("新增規格")
+        for radio in self.at.radio:
+            radio.set_value("手動輸入")
+        self.at.run()
         for field in self.at.number_input:
             if field.label == "每組商品數量":
                 field.set_value(2)
-            if field.label.startswith("國際運費"):
+            if field.label == "手動運費 (RMB)":
                 field.set_value(90.0)
         self.at.run()
         self.click("儲存這筆")
         self.assertEqual([r[14] for r in self.rows[1:]], [90, 90])
         self.assertEqual(sum(r[21] * r[17] for r in self.rows[1:]), (200 + 10 + 180) * 5)
+
+    def test_auto_tracks_boxes_method_and_settings(self):
+        self.enter()
+        self.assertEqual(self.at.radio[0].value, "自動計算")
+        self.assertEqual(self.at.metric[0].value, "¥180.00")
+        self.field("每組箱數").set_value(1).run()
+        self.assertEqual(self.at.metric[0].value, "¥90.00")
+        self.at.selectbox[0].select("指定海快").run()
+        self.assertEqual(self.at.metric[0].value, "¥255.00")
+        next(w for w in self.at.text_input if w.label == "海快 RMB/kg").set_value("7").run()
+        self.assertEqual(self.at.metric[0].value, "¥210.00")
+        self.click("儲存這筆")
+        self.assertEqual(self.rows[1][14], 210)
+        self.assertEqual(self.rows[1][19], "")
+
+    def test_existing_override_can_revert_to_auto(self):
+        self.enter()
+        self.click("儲存這筆")
+        self.rows[1][19] = 155
+        st.cache_data.clear()
+        self.at.run()
+        self.click("編輯")
+        self.assertEqual(self.at.radio[0].value, "手動輸入")
+        self.assertEqual(self.field("手動運費 (RMB)").value, 155)
+        self.field("每組箱數").set_value(1).run()
+        self.assertEqual(self.field("手動運費 (RMB)").value, 155)
+        self.at.radio[0].set_value("自動計算").run()
+        self.assertEqual(self.at.metric[0].value, "¥90.00")
+        self.assertFalse(any(w.label == "手動運費 (RMB)" for w in self.at.number_input))
+        self.click("儲存這筆")
+        row = self.ws.batch_update.call_args.args[0][0]["values"][0]
+        self.assertEqual((row[14], row[19], row[21]), (90, "", 1000))
+        self.rows[1] = row
+        st.cache_data.clear()
+        self.at.run()
+        self.click("編輯")
+        self.assertEqual(self.at.radio[0].value, "自動計算")
+
+    def test_independent_modes(self):
+        self.enter()
+        self.at.radio[0].set_value("手動輸入").run()
+        self.field("手動運費 (RMB)").set_value(12.5).run()
+        self.click("新增規格")
+        self.assertEqual([r.value for r in self.at.radio], ["手動輸入", "自動計算"])
+        [w for w in self.at.number_input if w.label == "每組商品數量"][1].set_value(1).run()
+        self.click("儲存這筆")
+        self.assertEqual([(r[14], r[19]) for r in self.rows[1:]], [(12.5, 12.5), (180, "")])
+        self.click("複製為新評估")
+        self.assertEqual([r.value for r in self.at.radio], ["手動輸入", "自動計算"])
+        self.click("移除")
+        self.assertEqual(self.at.radio[0].value, "自動計算")
+
+    def test_missing_manual_amount(self):
+        self.enter()
+        self.at.radio[0].set_value("手動輸入").run()
+        self.assertEqual(self.field("手動運費 (RMB)").value, 180)
+        self.field("手動運費 (RMB)").set_value(0.0).run()
+        self.assertFalse(any("到台合計" in w.value for w in self.at.markdown))
+        self.click("儲存這筆")
+        self.assertTrue(self.at.error)
+        self.ws.append_rows.assert_not_called()
 
     def test_legacy_and_express(self):
         self.enter(count=1)

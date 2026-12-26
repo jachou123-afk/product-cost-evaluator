@@ -25,6 +25,7 @@ HEADERS = [
     "中國境內運費RMB", "運送方式", "每組箱數",
 ]
 
+FREIGHT_MODES = ("自動計算", "手動輸入")
 SHIPPING = ("自動比價", "指定海運", "指定海快")
 
 DEFAULT_SETTINGS = {"匯率": "4.5", "每材NT": "90", "海運每kgNT": "15", "海快RMB每kg": "8.5"}
@@ -177,7 +178,8 @@ def calc_costs(variants, domestic, freight, rate):
     for v in variants:
         qty = v["數量"]
         goods = v["單價"] * qty
-        international = (v["運費覆蓋"] or freight) if qty else 0.0
+        amount = v["運費覆蓋"] if v["手動"] else freight
+        international = amount if qty else 0.0
         unit = v["單價"] + per_item + international / qty if qty else 0.0
         nt = unit * rate
         margin = 1 - nt / v["售價"] if v["售價"] and qty else None
@@ -201,7 +203,17 @@ def margin_label(m):
 
 # ---------------- Session ----------------
 def new_variant():
-    return {"規格": "", "單價": 0.0, "數量": 0, "售價": 0, "運費覆蓋": 0.0}
+    return {"規格": "", "單價": 0.0, "數量": 0, "售價": 0, "手動": False, "運費覆蓋": 0.0}
+
+
+def read_variant(row):
+    # 舊資料的空白或 0 都代表自動計算，正數才是原本手填的分攤額。
+    override = fnum(row["運費覆蓋RMB"])
+    return {
+        "規格": row["規格"], "單價": fnum(row["單價RMB"]),
+        "數量": int(fnum(row["一箱數量"])), "售價": int(fnum(row["預計售價"])),
+        "手動": override > 0, "運費覆蓋": override,
+    }
 
 
 def renew_inputs():
@@ -229,10 +241,12 @@ def save_evaluation(settings):
     costs = calc_costs(variants, f["境內"], fr["best"], rate)
     if not f["商品名稱"].strip():
         st.error("請先輸入商品名稱")
+    elif any(v["手動"] and v["運費覆蓋"] <= 0 for v in variants):
+        st.error("手動輸入的國際運費須大於 0，或請切回自動計算。")
     elif f["境內"] > 0 and not total_qty:
         st.error("有境內運費時，請先填數量以便分攤。")
     elif f["方式"] != SHIPPING[0] and not fr["best"] and any(
-        v["數量"] and not v["運費覆蓋"] for v in variants
+        v["數量"] and not v["手動"] for v in variants
     ):
         st.error("指定運送方式缺少計費資料，請補齊箱規、毛重或手動輸入國際運費。")
     else:
@@ -245,7 +259,7 @@ def save_evaluation(settings):
                 f["長"], f["寬"], f["高"], f["毛重"], round(fr["cai"], 4),
                 round(fr["sea_rmb"], 2), round(fr["express_rmb"], 2), fr["method"], round(used_fr, 2),
                 v["規格"], v["單價"], v["數量"], round(box_total, 2),
-                v["運費覆蓋"] if v["運費覆蓋"] > 0 else "",
+                v["運費覆蓋"] if v["手動"] else "",
                 round(cost_rmb, 3), round(cost_nt, 2), v["售價"],
                 round(margin, 4) if margin is not None else "",
                 settings["匯率"], settings["每材NT"], settings["海運每kgNT"], settings["海快RMB每kg"],
@@ -341,10 +355,10 @@ with tab_new:
         st.warning("請補齊箱規或毛重，尚無法估算所選方式的國際運費。")
 
     st.subheader("③ 規格成本試算")
-    st.caption("中國境內運費按件數分攤。每列預設計入一組的國際運費。混裝請逐列填分攤額，手填金額不再乘箱數。")
+    st.caption("自動計算會跟著第②區更新，每個規格計入一組國際運費。混裝時請選手動輸入，分別填入各規格分攤的總額。中國境內運費另按件數分攤。")
     outputs = []
     for i, v in enumerate(st.session_state.variants):
-        c = st.columns([1.5, 1, 1, 1, 1, 0.5])
+        c = st.columns([1.4, 1, 1, 1, 1.85, 1.15, 0.45])
         v["規格"] = c[0].text_input("規格名稱", v["規格"], key=f"vn{rev}_{i}", placeholder=f"規格 {i+1}")
         v["單價"] = c[1].number_input("單個價格 (RMB)", min_value=0.0, value=float(v["單價"]), step=0.1, key=f"vp{rev}_{i}")
         v["數量"] = c[2].number_input(
@@ -352,8 +366,24 @@ with tab_new:
             help="這組外箱內可販售的商品總數。分裝多箱的單件商品填 1。",
         )
         v["售價"] = c[3].number_input("預計售價 (NT)", min_value=0, value=int(v["售價"]), step=1, key=f"vs{rev}_{i}")
-        v["運費覆蓋"] = c[4].number_input("國際運費 (RMB, 0=自動)", min_value=0.0, value=float(v["運費覆蓋"]), step=1.0, key=f"vf{rev}_{i}")
-        if len(st.session_state.variants) > 1 and c[5].button("🗑️", key=f"vd{rev}_{i}"):
+        mode = c[4].radio(
+            "國際運費", FREIGHT_MODES, horizontal=True, key=f"vm{rev}_{i}",
+            index=int(v.get("手動", v["運費覆蓋"] > 0)),
+        )
+        if mode == "手動輸入" and not v.get("手動") and not v["運費覆蓋"]:
+            v["運費覆蓋"] = round(fr["best"], 2)
+        v["手動"] = mode == "手動輸入"
+        if v["手動"]:
+            v["運費覆蓋"] = c[5].number_input(
+                "手動運費 (RMB)", min_value=0.0, value=float(v["運費覆蓋"]),
+                step=1.0, key=f"vf{rev}_{i}", help="輸入這一列的國際運費總額，不再乘以箱數。",
+            )
+            if not v["運費覆蓋"]:
+                c[5].warning("請填入大於 0 的金額")
+        else:
+            amount = f"¥{fr['best']:,.2f}" if fr["best"] else "待補箱規"
+            c[5].metric("自動運費 (RMB)", amount)
+        if len(st.session_state.variants) > 1 and c[6].button("移除", key=f"vd{rev}_{i}"):
             st.session_state.variants.pop(i)
             renew_inputs()
             st.rerun()
@@ -364,15 +394,16 @@ with tab_new:
     variants = st.session_state.variants
     costs = calc_costs(variants, f["境內"], fr["best"], rate)
     total_qty = sum(v["數量"] for v in variants)
+    missing_amount = any(v["手動"] and not v["運費覆蓋"] for v in variants)
     for out, v, (goods, intl, unit, nt, margin) in zip(outputs, variants, costs):
-        if v["數量"]:
+        if v["數量"] and not (v["手動"] and not v["運費覆蓋"]):
             share = f["境內"] * v["數量"] / total_qty
-            source = "手填" if v["運費覆蓋"] else "自動"
+            source = "手動輸入" if v["手動"] else "自動計算"
             out.markdown(
                 f"貨款 **¥{goods:,.2f}**　·　境內分攤 **¥{share:.2f}**　·　國際（{source}） **¥{intl:.2f}**"
                 f"　·　每件 **¥{unit:.2f}／NT${nt:.2f}**　·　毛利率 **{margin_label(margin)}**"
             )
-    if total_qty:
+    if total_qty and not missing_amount:
         goods_sum = sum(c[0] for c in costs)
         intl_sum = sum(c[1] for v, c in zip(variants, costs) if v["數量"])
         total_nt = (goods_sum + f["境內"] + intl_sum) * rate
@@ -457,6 +488,9 @@ with tab_history:
                 qty = pd.to_numeric(g["一箱數量"], errors="coerce").fillna(0)
                 show.insert(4, "境內分攤RMB", (domestic * qty / (qty.sum() or 1)).round(2))
                 show.insert(5, "國際運費RMB", g["採用運費RMB"])
+                show.insert(5, "計算方式", g["運費覆蓋RMB"].map(
+                    lambda value: "手動輸入" if fnum(value) > 0 else "自動計算"
+                ))
                 show["毛利率"] = pd.to_numeric(show["毛利率"], errors="coerce").map(
                     lambda m: margin_label(m) if pd.notna(m) else "—"
                 )
@@ -478,11 +512,7 @@ with tab_history:
                         "長": fnum(first["長cm"]), "寬": fnum(first["寬cm"]),
                         "高": fnum(first["高cm"]), "毛重": fnum(first["毛重kg"]),
                     }
-                    st.session_state.variants = [
-                        {"規格": r["規格"], "單價": fnum(r["單價RMB"]), "數量": int(fnum(r["一箱數量"])),
-                         "售價": int(fnum(r["預計售價"])), "運費覆蓋": fnum(r["運費覆蓋RMB"])}
-                        for _, r in g.iterrows()
-                    ]
+                    st.session_state.variants = [read_variant(r) for _, r in g.iterrows()]
                     st.session_state.editing_id = rid
                     renew_inputs()
                     st.rerun()
@@ -495,11 +525,7 @@ with tab_history:
                         "長": fnum(first["長cm"]), "寬": fnum(first["寬cm"]),
                         "高": fnum(first["高cm"]), "毛重": fnum(first["毛重kg"]),
                     }
-                    st.session_state.variants = [
-                        {"規格": r["規格"], "單價": fnum(r["單價RMB"]), "數量": int(fnum(r["一箱數量"])),
-                         "售價": int(fnum(r["預計售價"])), "運費覆蓋": fnum(r["運費覆蓋RMB"])}
-                        for _, r in g.iterrows()
-                    ]
+                    st.session_state.variants = [read_variant(r) for _, r in g.iterrows()]
                     st.session_state.editing_id = None
                     renew_inputs()
                     st.rerun()
